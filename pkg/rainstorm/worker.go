@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -104,6 +105,10 @@ func (s *Server) runTaskProcess(task *Task, routingTable map[int][]string) {
 	// Add RainStorm leader address for metrics reporting
 	if task.RainStormLeader != "" {
 		args = append(args, fmt.Sprintf("--rainstorm-leader=%s", task.RainStormLeader))
+	}
+
+	if task.ExactlyOnce {
+		args = append(args, "--exactly-once", fmt.Sprintf("--next-stage=%d", nextStageID))
 	}
 
 	// Then add operator-specific arguments (pass as-is, don't split on whitespace)
@@ -362,14 +367,10 @@ func (s *Server) runSourceTask(task *Task, targets []string) {
 
 	// Partition: each task processes lines where (lineIndex % TotalTasks == TaskIndex)
 	// Store both line content and original line number
-	type lineWithNum struct {
-		content     string
-		origLineNum int
-	}
-	var lines []lineWithNum
+	var lines []sourceLine
 	for i, line := range allLines {
 		if i%task.TotalTasks == task.TaskIndex {
-			lines = append(lines, lineWithNum{content: line, origLineNum: i + 1}) // 1-indexed line numbers
+			lines = append(lines, sourceLine{content: line, origLineNum: i + 1}) // 1-indexed line numbers
 		}
 	}
 	log.Printf("[SOURCE] Task %s processing %d/%d lines (partition %d/%d)",
@@ -379,6 +380,11 @@ func (s *Server) runSourceTask(task *Task, targets []string) {
 	if len(targets) == 0 {
 		log.Printf("[SOURCE] No downstream targets configured!")
 		task.State = TaskStateCompleted
+		return
+	}
+
+	if task.ExactlyOnce {
+		s.runExactlyOnceSource(task, targets, hydfsFilename, lines, perTaskRate)
 		return
 	}
 
@@ -429,7 +435,7 @@ func (s *Server) runSourceTask(task *Task, targets []string) {
 	}()
 
 	// 4. Emit tuples with hash partitioning and rate limiting
-	tuplesSent := 0
+	var tuplesSent atomic.Int64
 	metricsStartTime := time.Now()
 
 	// Start metrics reporting goroutine
@@ -463,12 +469,7 @@ func (s *Server) runSourceTask(task *Task, targets []string) {
 		}
 
 		// Create tuple with unique ID using original line number
-		tuple := Tuple{
-			Type:  "tuple",
-			Key:   fmt.Sprintf("%s:%d", hydfsFilename, lineInfo.origLineNum),
-			Value: lineContent,
-			ID:    fmt.Sprintf("%s-tuple-%d", task.ID, lineInfo.origLineNum),
-		}
+		tuple := sourceTuple(task.ID, hydfsFilename, lineContent, lineInfo.origLineNum)
 
 		// Hash partition to target
 		hash := hashString(tuple.Key)
@@ -583,16 +584,15 @@ func (s *Server) runSourceTask(task *Task, targets []string) {
 		if !success {
 			log.Printf("[SOURCE] CRITICAL: Failed to deliver tuple %s to %s after retries", tuple.ID, target)
 		} else {
-			tuplesSent++
 			// Log progress every 100 tuples
-			if tuplesSent%100 == 0 {
-				log.Printf("[SOURCE] Sent %d tuples...", tuplesSent)
+			if sent := tuplesSent.Add(1); sent%100 == 0 {
+				log.Printf("[SOURCE] Sent %d tuples...", sent)
 			}
 		}
 	}
 
 	log.Printf("[SOURCE] Task %s sent %d tuples, now sending EOF markers",
-		task.ID, tuplesSent)
+		task.ID, tuplesSent.Load())
 
 	// 5. Send EOF markers to all targets
 	eofTuple := Tuple{
@@ -612,10 +612,82 @@ func (s *Server) runSourceTask(task *Task, targets []string) {
 	}
 
 	log.Printf("[SOURCE] TASK END: TaskID=%s, VM=%s, Status=SUCCESS, TuplesSent=%d",
-		task.ID, task.AssignedWorker, tuplesSent)
+		task.ID, task.AssignedWorker, tuplesSent.Load())
 	task.State = TaskStateCompleted
 
 	// Report completion to leader
+	s.ReportTaskCompleted(task, true, "")
+}
+
+// sourceLine is one line of the input file with its 1-indexed line number.
+type sourceLine struct {
+	content     string
+	origLineNum int
+}
+
+// sourceTuple builds the tuple for an input line. The ID depends only on the task
+// and the line number, so a line sent twice is recognized as a duplicate.
+func sourceTuple(taskID, filename, line string, lineNum int) Tuple {
+	return Tuple{
+		Type:  "tuple",
+		Key:   fmt.Sprintf("%s:%d", filename, lineNum),
+		Value: line,
+		ID:    fmt.Sprintf("%s-tuple-%d", taskID, lineNum),
+	}
+}
+
+// runExactlyOnceSource streams lines downstream and fails the task rather than
+// skip a line it cannot deliver.
+func (s *Server) runExactlyOnceSource(task *Task, targets []string, filename string, lines []sourceLine, rate int) {
+	leaderAddr := net.JoinHostPort(s.Config.VMs[0], fmt.Sprintf("%d", s.Config.RainStormPort))
+	sender := newReliableSender(targets, func() (stageLocation, error) {
+		return locateStage(leaderAddr, task.StageID+1)
+	})
+	defer sender.close()
+
+	var sent atomic.Int64
+	stopMetrics := make(chan bool)
+	go s.reportSourceMetrics(task, &sent, time.Now(), stopMetrics)
+	defer func() { stopMetrics <- true }()
+
+	stream := func() error {
+		var tick <-chan time.Time
+		if rate > 0 {
+			ticker := time.NewTicker(time.Second / time.Duration(rate))
+			defer ticker.Stop()
+			tick = ticker.C
+		}
+		for _, line := range lines {
+			content := strings.TrimSpace(line.content)
+			if content == "" {
+				continue
+			}
+			if tick != nil {
+				<-tick
+			}
+			if err := sender.send(sourceTuple(task.ID, filename, content, line.origLineNum)); err != nil {
+				return err
+			}
+			sent.Add(1)
+		}
+		return sender.broadcast(Tuple{
+			Type:  "tuple",
+			Key:   "EOF",
+			Value: "end-of-stream",
+			ID:    task.ID + "-eof",
+			IsEOF: true,
+		})
+	}
+
+	if err := stream(); err != nil {
+		log.Printf("[SOURCE] TASK END: TaskID=%s, VM=%s, Status=FAILED, Error=%v", task.ID, task.AssignedWorker, err)
+		task.State = TaskStateFailed
+		s.ReportTaskCompleted(task, false, err.Error())
+		return
+	}
+	log.Printf("[SOURCE] TASK END: TaskID=%s, VM=%s, Status=SUCCESS, TuplesSent=%d",
+		task.ID, task.AssignedWorker, sent.Load())
+	task.State = TaskStateCompleted
 	s.ReportTaskCompleted(task, true, "")
 }
 
@@ -774,7 +846,7 @@ func (s *Server) NotifyLeaderTaskFailed(task *Task, errorMsg string) {
 }
 
 // reportSourceMetrics periodically reports processing rate to leader for source tasks
-func (s *Server) reportSourceMetrics(task *Task, tuplesProcessed *int, startTime time.Time, stopChan chan bool) {
+func (s *Server) reportSourceMetrics(task *Task, tuplesProcessed *atomic.Int64, startTime time.Time, stopChan chan bool) {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
@@ -784,7 +856,7 @@ func (s *Server) reportSourceMetrics(task *Task, tuplesProcessed *int, startTime
 		case <-stopChan:
 			return
 		case <-ticker.C:
-			currentCount := *tuplesProcessed
+			currentCount := int(tuplesProcessed.Load())
 			processedThisSecond := currentCount - lastCount
 			lastCount = currentCount
 

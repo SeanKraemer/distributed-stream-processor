@@ -354,3 +354,24 @@ func TestListFiles(t *testing.T) {
 		t.Errorf("ListFiles after delete = %v, want [file0.txt file2.txt]", names)
 	}
 }
+
+func TestFilesThatDifferOnlyInExtensionStaySeparate(t *testing.T) {
+	bs := NewBlockStore(t.TempDir())
+	for name, content := range map[string]string{"log.0001": "one", "log.0002": "two"} {
+		if err := bs.AppendFile(name, []byte(content), "client"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, want := range map[string]string{"log.0001": "one", "log.0002": "two"} {
+		got, err := bs.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
+	}
+	if bs.FileExists("log.0003") {
+		t.Error("log.0003 exists but was never written")
+	}
+}

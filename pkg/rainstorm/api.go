@@ -46,11 +46,45 @@ func StartOperation(op UserOperation) {
 	hydfsLeader := flag.String("hydfs-leader", "", "HyDFS leader address (host:port) for appends")
 	taskID := flag.String("task-id", "", "Task ID for state file naming (critical for recovery)")
 	rainstormLeader := flag.String("rainstorm-leader", "", "RainStorm leader address (host:port) for metrics reporting")
+	exactlyOnce := flag.Bool("exactly-once", false, "Commit each tuple to a write-ahead log before ACKing it")
+	nextStage := flag.Int("next-stage", 0, "Stage that --targets belong to (exactly-once mode)")
 	flag.Parse()
 
 	if *port == 0 {
 		log.Fatal("Port required")
 	}
+
+	if *exactlyOnce {
+		if *taskID == "" || *hydfsLeader == "" || *numSources == 0 {
+			log.Fatal("--exactly-once needs --task-id, --hydfs-leader and --num-sources")
+		}
+		cfg := exactlyOnceConfig{
+			taskID:     *taskID,
+			port:       *port,
+			numSources: *numSources,
+			outputFile: *outputFile,
+			log:        newHyDFSLog(*hydfsLeader, *taskID),
+		}
+		if *targets != "" {
+			var locate func() (stageLocation, error)
+			if *rainstormLeader != "" {
+				locate = func() (stageLocation, error) { return locateStage(*rainstormLeader, *nextStage) }
+			}
+			cfg.downstream = newReliableSender(strings.Split(*targets, ","), locate)
+		} else if *hydfsDestFile != "" {
+			cfg.publish = func(lines []string) error {
+				return hydfsAppendSync(*hydfsLeader, *hydfsDestFile, *taskID, strings.Join(lines, "\n")+"\n")
+			}
+		}
+		task := newExactlyOnceTask(op, cfg)
+		go LogMetricsPeriodicallyWithReport(*taskID, &task.processed, time.Now(), *rainstormLeader)
+		if err := task.run(); err != nil {
+			log.Fatalf("[EO] %s: %v", *taskID, err)
+		}
+		return
+	}
+
+	// Everything below is the at-least-once path, which also supports autoscaling.
 
 	// Target list and mutex for dynamic routing updates during autoscaling
 	var targetList []string
@@ -61,7 +95,7 @@ func StartOperation(op UserOperation) {
 
 	log.Printf("[OP] Starting operation on port %d with %d targets", *port, len(targetList))
 
-	// State tracking for Exactly-Once
+	// IDs already handled, to skip most duplicates
 	processedIDs := make(map[string]bool)
 	var processedIDsMutex sync.Mutex
 
@@ -124,7 +158,7 @@ func StartOperation(op UserOperation) {
 	var isShuttingDown int32 = 0
 
 	// Metrics tracking
-	tuplesProcessed := 0
+	var tuplesProcessed atomic.Int64
 	metricsStartTime := time.Now()
 
 	// Start periodic metrics logging and reporting to leader
@@ -517,8 +551,8 @@ func StartOperation(op UserOperation) {
 
 		if !success {
 			log.Printf("[OP] Failed to deliver tuple %s to %s after retries", t.ID, target)
-			// In exactly-once, we should probably crash or retry forever?
-			// For now, log and continue, but this is data loss.
+			// At-least-once gives up here. Exactly-once mode never drops a tuple
+			// (see reliableSender in exactly_once.go).
 		}
 	}
 
@@ -624,15 +658,15 @@ func StartOperation(op UserOperation) {
 						continue
 					} // Track metrics (only for non-EOF tuples)
 					if !t.IsEOF {
-						tuplesProcessed++
+						tuplesProcessed.Add(1)
 					}
 
 					// Process the tuple
 					op.Process(t, emit)
 
-					// For exactly-once: Checkpoint to HyDFS BEFORE sending ACK
-					// This ensures that if we crash after ACK, the ID is already persisted
-					// and will be recovered on restart (preventing duplicate processing)
+					// Record the ID so a restarted task can skip most duplicates. The
+					// append is asynchronous, so a crash can lose the last ~500ms of IDs.
+					// That is acceptable here, but not in exactly-once mode.
 					if !t.IsEOF && *hydfsLeader != "" && atomic.LoadInt32(&isShuttingDown) == 0 {
 						// Queue for async batch checkpoint (still needed for performance)
 						if stateLogChan != nil {
@@ -762,18 +796,18 @@ func fetchStateFromHyDFS(leaderAddr, filename string) ([]string, error) {
 
 // LogMetricsPeriodically logs processing rate every second
 // This should be called in a goroutine before starting the operation
-func LogMetricsPeriodically(taskID string, tuplesProcessed *int, startTime time.Time) {
+func LogMetricsPeriodically(taskID string, tuplesProcessed *atomic.Int64, startTime time.Time) {
 	LogMetricsPeriodicallyWithReport(taskID, tuplesProcessed, startTime, "")
 }
 
 // LogMetricsPeriodicallyWithReport logs processing rate every second and optionally sends to leader
-func LogMetricsPeriodicallyWithReport(taskID string, tuplesProcessed *int, startTime time.Time, leaderAddr string) {
+func LogMetricsPeriodicallyWithReport(taskID string, tuplesProcessed *atomic.Int64, startTime time.Time, leaderAddr string) {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
 	lastCount := 0
 	for range ticker.C {
-		currentCount := *tuplesProcessed
+		currentCount := int(tuplesProcessed.Load())
 		processedThisSecond := currentCount - lastCount
 		lastCount = currentCount
 
@@ -822,8 +856,7 @@ func sendMetricsToLeaderFromAPI(leaderAddr, taskID string, tuplesProcessed int, 
 
 // hydfsAppendWorker batches output lines and appends them to HyDFS periodically
 // This reduces the number of HyDFS operations for better performance
-// For exactly-once semantics, we flush aggressively to minimize the window
-// where a crash could lose checkpointed IDs
+// Not used in exactly-once mode, where every append waits for HyDFS to confirm it
 func hydfsAppendWorker(leaderAddr, destFile string, appendChan chan string, stopChan chan bool, taskPort int) {
 	// Buffer to accumulate lines
 	var buffer []string
@@ -895,7 +928,7 @@ func hydfsAppendWorker(leaderAddr, destFile string, appendChan chan string, stop
 }
 
 // syncCheckpointToHyDFS performs a synchronous checkpoint of a single tuple ID to HyDFS
-// This is used when the async channel is full, to ensure exactly-once semantics
+// This is used when the async channel is full
 func syncCheckpointToHyDFS(leaderAddr, stateFile, tupleID string, taskPort int) {
 	conn, err := net.DialTimeout("tcp", leaderAddr, 2*time.Second)
 	if err != nil {

@@ -48,6 +48,8 @@ jobs:
           ALIVE=$(grep -c "Alive" /tmp/members.txt)
           echo "Alive members: $ALIVE"
           test "$ALIVE" -eq 10
+      - name: Exactly-once test — kill the task holding the counts mid-job
+        run: ./scripts/mp4/run_test.sh 2 STOP 4 count
       - name: Tear down
         if: always()
         run: docker compose down -v

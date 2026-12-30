@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/SeanKraemer/distributed-stream-processor/internal/debuglog"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -689,6 +691,81 @@ func startGossipLoop(node *common.Node) {
 	}
 }
 
+// handleAppend appends to a HyDFS file: locally if this node holds a replica, else
+// on the primary. With want_ack set, a nil error means the data is written.
+func handleAppend(node *common.Node, msg NodeMessage) error {
+	content, ok := msg.Data["content"].(string)
+	if !ok {
+		return errors.New("invalid content")
+	}
+	clientID, ok := msg.Data["client_id"].(string)
+	if !ok {
+		return errors.New("invalid client_id")
+	}
+
+	// Calculate file hash to find correct replicas
+	fileID := hashing.HashString(msg.Filename)
+	infoMap := node.Membership.GetInfoMap()
+	replicas := hashing.GetSuccessors(fileID, infoMap, hashing.NumReplicas)
+	if len(replicas) == 0 {
+		return errors.New("no replicas found")
+	}
+
+	if slices.Contains(replicas, node.RingID) {
+		// This node is a replica - append locally only (merge will sync to other replicas)
+		if err := globalBlockStore.AppendFile(msg.Filename, []byte(content), clientID); err != nil {
+			return err
+		}
+		log.Printf("[APPEND] Successfully appended to file '%s' (%d bytes from client %s)",
+			msg.Filename, len(content), clientID)
+		return nil
+	}
+
+	// This node is NOT a replica - forward to PRIMARY replica only
+	primaryInfo, ok := infoMap[replicas[0]]
+	if !ok || primaryInfo.State != membership.Alive {
+		return errors.New("primary replica not available")
+	}
+	wantAck, _ := msg.Data["want_ack"].(bool)
+	forwardMsg := NodeMessage{
+		Type:      "append_file",
+		Sender:    msg.Sender,
+		Operation: "append",
+		Filename:  msg.Filename,
+		Data: map[string]interface{}{
+			"file_id":   float64(fileID),
+			"content":   content,
+			"client_id": clientID,
+			"want_ack":  wantAck,
+		},
+		Timestamp: time.Now().UnixNano(),
+	}
+
+	jsonData, _ := json.Marshal(forwardMsg)
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", primaryInfo.Hostname, primaryInfo.Port), 5*time.Second)
+	if err != nil {
+		return fmt.Errorf("connect to primary %s: %w", primaryInfo.Hostname, err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write(append(jsonData, '\n')); err != nil {
+		return fmt.Errorf("forward to primary %s: %w", primaryInfo.Hostname, err)
+	}
+	log.Printf("[APPEND] Forwarded to primary %s:%d", primaryInfo.Hostname, primaryInfo.Port)
+	if !wantAck {
+		return nil
+	}
+
+	var reply NodeMessage
+	if err := json.NewDecoder(conn).Decode(&reply); err != nil {
+		return fmt.Errorf("reply from primary %s: %w", primaryInfo.Hostname, err)
+	}
+	if reply.Type != "append_file_response" {
+		return fmt.Errorf("primary %s: %v", primaryInfo.Hostname, reply.Data["message"])
+	}
+	return nil
+}
+
 // handleNodeConnection handles internal node control connections for inter-node messages.
 func handleNodeConnection(node *common.Node, conn net.Conn) {
 	defer conn.Close()
@@ -989,6 +1066,8 @@ func handleNodeConnection(node *common.Node, conn net.Conn) {
 				// Check if this node is the primary (first replica)
 				isPrimary := len(replicas) > 0 && replicas[0] == node.RingID
 
+				// Only the primary can say that a file does not exist. If the forward
+				// below fails, the file may well be there.
 				if !isPrimary && len(replicas) > 0 {
 					// Forward to primary replica
 					primaryID := replicas[0]
@@ -1035,7 +1114,8 @@ func handleNodeConnection(node *common.Node, conn net.Conn) {
 					Operation: "get",
 					Filename:  msg.Filename,
 					Data: map[string]interface{}{
-						"message": fmt.Sprintf("file not found: %v", err),
+						"message":   fmt.Sprintf("file not found: %v", err),
+						"not_found": isPrimary && !globalBlockStore.FileExists(msg.Filename),
 					},
 					Timestamp: time.Now().UnixNano(),
 				}
@@ -1112,85 +1192,29 @@ func handleNodeConnection(node *common.Node, conn net.Conn) {
 			// Per MP3 specs: eventual consistency - merge will sync replicas later
 			log.Printf("[APPEND] Received append request for '%s' from %s", msg.Filename, msg.Sender)
 
-			// Extract file data
-			content, ok := msg.Data["content"].(string)
-			if !ok {
-				log.Printf("[APPEND] Invalid content for %s", msg.Filename)
-				break
+			err := handleAppend(node, msg)
+			if err != nil {
+				log.Printf("[APPEND] Append to '%s' failed: %v", msg.Filename, err)
 			}
 
-			clientID, ok := msg.Data["client_id"].(string)
-			if !ok {
-				log.Printf("[APPEND] Invalid client_id for %s", msg.Filename)
-				break
-			}
-
-			// Calculate file hash to find correct replicas
-			fileID := hashing.HashString(msg.Filename)
-			infoMap := node.Membership.GetInfoMap()
-			replicas := hashing.GetSuccessors(fileID, infoMap, hashing.NumReplicas)
-
-			if len(replicas) == 0 {
-				log.Printf("[APPEND] No replicas found for '%s'", msg.Filename)
-				break
-			}
-
-			// Check if this node is a replica for this file
-			isReplica := false
-			for _, replicaID := range replicas {
-				if replicaID == node.RingID {
-					isReplica = true
-					break
-				}
-			}
-
-			if isReplica {
-				// This node is a replica - append locally only (merge will sync to other replicas)
-				err := globalBlockStore.AppendFile(msg.Filename, []byte(content), clientID)
-				if err != nil {
-					log.Printf("[APPEND] Failed to append to file '%s': %v", msg.Filename, err)
-				} else {
-					log.Printf("[APPEND] Successfully appended to file '%s' (%d bytes from client %s)",
-						msg.Filename, len(content), clientID)
-				}
-			} else {
-				// This node is NOT a replica - forward to PRIMARY replica only
-				primaryID := replicas[0]
-				primaryInfo, ok := infoMap[primaryID]
-				if !ok || primaryInfo.State != membership.Alive {
-					log.Printf("[APPEND] Primary replica not available for '%s'", msg.Filename)
-					break
-				}
-
-				log.Printf("[APPEND] Forwarding append for '%s' to primary %s", msg.Filename, primaryInfo.Hostname)
-
-				forwardMsg := NodeMessage{
-					Type:      "append_file",
-					Sender:    msg.Sender,
+			// Callers that need the data stored before they go on (the exactly-once
+			// write-ahead log) ask for a reply. It is sent after the write returns.
+			if wantAck, _ := msg.Data["want_ack"].(bool); wantAck {
+				response := NodeMessage{
+					Type:      "append_file_response",
 					Operation: "append",
 					Filename:  msg.Filename,
-					Data: map[string]interface{}{
-						"file_id":   float64(fileID),
-						"content":   content,
-						"client_id": clientID,
-					},
 					Timestamp: time.Now().UnixNano(),
 				}
-
-				jsonData, _ := json.Marshal(forwardMsg)
-				fwdConn, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", primaryInfo.Hostname, primaryInfo.Port), 5*time.Second)
 				if err != nil {
-					log.Printf("[APPEND] Failed to forward to primary %s: %v", primaryInfo.Hostname, err)
-					break
+					response.Type = "error"
+					response.Data = map[string]interface{}{"message": err.Error()}
 				}
-
-				fwdConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				if _, err := fwdConn.Write(append(jsonData, '\n')); err != nil {
-					log.Printf("[APPEND] Failed to send forward to primary %s: %v", primaryInfo.Hostname, err)
-				} else {
-					log.Printf("[APPEND] Forwarded to primary %s:%d", primaryInfo.Hostname, primaryInfo.Port)
+				jsonData, _ := json.Marshal(response)
+				conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if _, err := conn.Write(append(jsonData, '\n')); err != nil {
+					log.Printf("[APPEND] Failed to send response: %v", err)
 				}
-				fwdConn.Close()
 			}
 
 		case "merge_request":

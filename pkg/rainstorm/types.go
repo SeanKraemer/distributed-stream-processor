@@ -45,7 +45,7 @@ type Task struct {
 	HyDFSDestFile   string       // HyDFS destination filename for sink output (empty for non-sink)
 	HyDFSLeader     string       // HyDFS leader address (host:port) for appends
 	RainStormLeader string       // RainStorm leader address (host:port) for metrics reporting
-	ExactlyOnce     bool         // Enable exactly-once semantics with checkpointing
+	ExactlyOnce     bool         // Commit every tuple to a write-ahead log before ACKing it (see exactly_once.go)
 }
 
 // RainStormMessage represents the communication envelope for the RainStorm system
@@ -141,4 +141,5 @@ type GetTaskLocationPayload struct {
 // GetTaskLocationResponse returns the current addresses for a stage
 type GetTaskLocationResponse struct {
 	Addresses []string `json:"addresses"` // List of "host:port" for all tasks in stage
+	Completed []bool   `json:"completed"` // Whether each of those tasks finished successfully
 }

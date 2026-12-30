@@ -22,7 +22,7 @@ make down
 
 `make demo` uploads a dataset to HyDFS, submits a 2-stage filter+count pipeline with exactly-once semantics, waits for completion, and checks the aggregated results against ground truth (pattern `STOP`: 34 rows, 14 unique sign messages).
 
-To re-run the demo, reset first — exactly-once dedup state persists in the HyDFS volumes and a stale-state re-run would (correctly) suppress all output:
+To re-run the demo, reset first — each task's write-ahead log persists in the HyDFS volumes, so a second job would recover the first job's state:
 
 ```bash
 make reset && make demo
@@ -32,7 +32,8 @@ make reset && make demo
 
 ```bash
 ./scripts/mp4/run_test.sh 1    # filter & count, verified against ground truth
-./scripts/mp4/run_test.sh 2    # exactly-once under a mid-run task kill
+./scripts/mp4/run_test.sh 2    # exactly-once, killing a grep task mid-run
+./scripts/mp4/run_test.sh 2 STOP 4 count    # same, killing the task that holds the counts
 ./scripts/mp4/run_test.sh 3    # autoscaling under load
 ```
 
@@ -51,14 +52,14 @@ Detach from `docker attach node1` without stopping the container with `ctrl+a`, 
 
 ## Fault Tolerance Check
 
-With the cluster running:
+With the cluster running and no job in progress:
 
 ```bash
 docker stop node5
 make logs
 ```
 
-The leader should detect the failed worker through SWIM, reassign stream tasks, and continue processing with surviving nodes. HyDFS data is replicated across successors in the ring.
+SWIM should mark the node failed within about 6 seconds, and HyDFS should re-replicate its files to the next nodes in the ring. The leader does not reschedule stream tasks from a lost node, so a job running at that moment does not finish. To test recovery of a stream task, use Test 2 above.
 
 ## Artifact Policy
 

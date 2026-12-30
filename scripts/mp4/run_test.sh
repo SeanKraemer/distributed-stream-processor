@@ -4,7 +4,7 @@
 # Usage:
 #   ./scripts/mp4/run_test.sh 0                           # Test 0: identity pass-through
 #   ./scripts/mp4/run_test.sh 1 [PATTERN] [COLUMN]        # Test 1: filter & count
-#   ./scripts/mp4/run_test.sh 2 [PATTERN] [COLUMN]        # Test 2: exactly-once under task failure
+#   ./scripts/mp4/run_test.sh 2 [PATTERN] [COLUMN] [grep|count]  # Test 2: exactly-once, killing that task mid-run
 #   ./scripts/mp4/run_test.sh 3 [PATTERN] [RATE] [LW] [HW]  # Test 3: autoscaling
 #
 # Flow:
@@ -68,7 +68,8 @@ case "$TEST_NUM" in
     1|2)
         PATTERN="${2:-STOP}"
         COLUMN="${3:-4}"
-        "$TEST_SCRIPT" "$PATTERN" "$COLUMN"
+        KILL_OP="${4:-grep}" # Test 2 only
+        "$TEST_SCRIPT" "$PATTERN" "$COLUMN" "$KILL_OP"
         ;;
     3)
         PATTERN="${2:-SIGN_REGULATORY}"

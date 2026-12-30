@@ -1,5 +1,10 @@
 # MP4 Experiment Guide
 
+> **Known problem:** `run_experiments.sh` times RainStorm with a fixed `sleep` (45 or 60 seconds) instead of
+> waiting for the job to finish, so its RainStorm throughput numbers are not measurements. The jobs also run
+> with exactly-once off. Replace the sleep with a wait for `RUN END` in the leader log before using this
+> workflow to compare systems. This guide is kept as a record of the course work.
+
 **Complete workflow for running Spark experiments and generating report plots**
 
 ---

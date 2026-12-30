@@ -43,11 +43,10 @@ func NewBlockStore(baseDir string) *BlockStore {
 	}
 }
 
-// getFileDir returns the directory path for a given HyDFS filename
+// getFileDir returns the directory path for a given HyDFS filename. It keeps the
+// extension: without it, a.txt and a.csv would share a directory and mix blocks.
 func (bs *BlockStore) getFileDir(hydfsFilename string) string {
-	// Remove extension to create directory name
-	name := strings.TrimSuffix(hydfsFilename, filepath.Ext(hydfsFilename))
-	return filepath.Join(bs.baseDir, name)
+	return filepath.Join(bs.baseDir, hydfsFilename)
 }
 
 // CreateFile creates a new file with block-based storage

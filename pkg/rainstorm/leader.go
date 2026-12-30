@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -77,6 +78,13 @@ func (s *Server) HandleSubmitJob(msg RainStormMessage) {
 
 	workerIndex := 0
 
+	// Exactly-once needs a fixed number of partitions per stage, and autoscaling
+	// changes it. A job that asks for both runs at-least-once.
+	exactlyOnce := payload.ExactlyOnce && !payload.AutoScale
+	if payload.ExactlyOnce && payload.AutoScale {
+		log.Printf("[LEADER] Exactly-once is not supported with autoscaling. Running this job at-least-once.")
+	}
+
 	// Stage 1: Source (Implicit or Explicit?)
 	// Spec: "RainStorm must read input files from HyDFS and use them to produce the source stream... for the first stage"
 	// So we create "Source Tasks".
@@ -98,6 +106,7 @@ func (s *Server) HandleSubmitJob(msg RainStormMessage) {
 			TaskIndex:      i,
 			TotalTasks:     numTasks,
 			JobTimestamp:   jobTimestamp, // All tasks use same job folder
+			ExactlyOnce:    exactlyOnce,
 		}
 		// Set RainStorm leader for metrics reporting (introducer = VMs[0])
 		if len(s.Config.VMs) > 0 {
@@ -135,6 +144,7 @@ func (s *Server) HandleSubmitJob(msg RainStormMessage) {
 				State:          TaskStateIdle,
 				NumSources:     numTasks,     // All stages need to track EOF from upstream tasks
 				JobTimestamp:   jobTimestamp, // All tasks use same job folder
+				ExactlyOnce:    exactlyOnce,
 			}
 
 			// ALL stages need HyDFS leader for exactly-once checkpointing
@@ -920,14 +930,22 @@ func (s *Server) HandleTaskCompleted(msg RainStormMessage) {
 
 	// Update task state
 	s.AllTasksMutex.Lock()
+	exactlyOnce := false
 	if task, ok := s.AllTasks[payload.TaskID]; ok {
+		exactlyOnce = task.ExactlyOnce
 		if payload.Success {
 			task.State = TaskStateCompleted
-		} else {
+		} else if !exactlyOnce {
 			task.State = TaskStateFailed
 		}
 	}
 	s.AllTasksMutex.Unlock()
+
+	// In exactly-once mode a failed task is not done. HandleTaskFailure restarts it
+	// under the same ID, and the job has to wait for that restarted task.
+	if exactlyOnce && !payload.Success {
+		return
+	}
 
 	// Track completion for RUN END (with duplicate detection)
 	s.JobMutex.Lock()
@@ -1072,6 +1090,12 @@ func (s *Server) HandleTaskFailure(msg RainStormMessage) {
 	// Use the first available worker (simple strategy)
 	newWorker := workers[0]
 
+	// A sink's output file lives on its worker's local disk. Restarting the sink on
+	// the same worker replaces that file instead of leaving a second copy elsewhere.
+	if task.OutputFile != "" && slices.Contains(workers, payload.VM) {
+		newWorker = payload.VM
+	}
+
 	// CRITICAL: Preserve task identity (same TaskID) so it can find its checkpoint
 	// Create a new Task struct with the same ID and configuration
 	restartTask := Task{
@@ -1134,14 +1158,16 @@ func (s *Server) HandleGetTaskLocation(conn net.Conn, msg RainStormMessage) {
 	var payload GetTaskLocationPayload
 	json.Unmarshal(data, &payload)
 
-	// Get current routing table
+	// Copy under the lock: restarts edit the routing table in place.
 	s.JobMutex.RLock()
-	addresses := s.CurrentRoutingTable[payload.StageID]
-	s.JobMutex.RUnlock()
-
 	response := GetTaskLocationResponse{
-		Addresses: addresses,
+		Addresses: slices.Clone(s.CurrentRoutingTable[payload.StageID]),
 	}
+	for i := range response.Addresses {
+		taskID := fmt.Sprintf("stage%d-task-%d", payload.StageID, i)
+		response.Completed = append(response.Completed, s.CompletedTaskIDs[taskID])
+	}
+	s.JobMutex.RUnlock()
 
 	encoder := json.NewEncoder(conn)
 	if err := encoder.Encode(response); err != nil {

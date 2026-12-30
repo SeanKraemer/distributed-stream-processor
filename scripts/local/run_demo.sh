@@ -42,14 +42,13 @@ if ! docker ps --filter "name=node1" --filter "status=running" -q | grep -q .; t
     exit 1
 fi
 
-# Exactly-once state files are keyed by task ID and persist in the HyDFS
-# volumes. A second job submission would recover the previous run's
-# processed-tuple IDs and reject everything as duplicates, producing empty
-# output. Require a clean cluster instead of confusing the user.
+# Write-ahead logs are keyed by task ID and persist in the HyDFS volumes, so a
+# second job would recover the previous job's state. Require a clean cluster
+# instead of confusing the user.
 for n in $(seq 1 10); do
     if docker exec "node$n" sh -c 'ls /app/hydfs_storage 2>/dev/null | grep -qE "task-"'; then
-        echo "ERROR: HyDFS contains state from a previous job (exactly-once dedup"
-        echo "       would suppress all output on a re-run)."
+        echo "ERROR: HyDFS contains state from a previous job, and this one would"
+        echo "       recover it."
         echo ""
         echo "Reset the cluster first:  make reset"
         exit 1
